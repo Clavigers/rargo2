@@ -1831,7 +1831,7 @@ impl Daemon {
         let left_out = snap.and_then(|s| s.left_out.as_ref()).zip(wt);
         command.start(left_out.is_some());
         let since_ns = io::system_now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0);
-        let mut written = BTreeSet::new();
+        let mut written = BTreeMap::new();
         let mut bet_rx = None;
         if let Some(oneshot_rx) = bet {
             let (bet_tx, bet_notes) = unbounded_channel();
