@@ -70,6 +70,7 @@ pub struct Daemon {
     pub pool: OnceCell<Arc<crate::remote::Pool>>,
     pub(crate) nix_attached: std::rc::Rc<crate::nixmanifest::Attached>,
     nix_hashing: OnceCell<crate::nixmanifest::Hashing>,
+    nix_hashing_init: crate::io::Mutex<()>,
     pub drift_report: RefCell<Option<String>>,
     pub last_clients: RefCell<HashMap<String, crate::drift::LastClient>>,
     pub deliveries: RefCell<Deliveries>,
@@ -199,6 +200,7 @@ struct Counts {
     fix_disallowed: bool,
     errors: usize,
     warnings_seen: usize,
+    missing_target: Option<String>,
 }
 
 #[derive(Default)]
@@ -211,6 +213,7 @@ struct Ui {
     future_incompat: BTreeMap<usize, Vec<String>>,
     counts: HashMap<usize, Counts>,
     said_waiting: bool,
+    said_missing_target: bool,
 }
 
 struct Run {
@@ -267,6 +270,7 @@ impl Daemon {
             pool: OnceCell::new(),
             nix_attached: Default::default(),
             nix_hashing: OnceCell::new(),
+            nix_hashing_init: crate::io::Mutex::new(()),
             drift_report: RefCell::new(None),
             last_clients: RefCell::new(HashMap::new()),
             deliveries: RefCell::new(Deliveries { random: crate::rng::Rng::new(seed), by_worktree: BTreeMap::new() }),
@@ -344,6 +348,11 @@ impl Daemon {
 
     /// The thread that hashes Nix store paths, started when it is first wanted.
     pub(crate) fn nix_hashing(&self) -> &crate::nixmanifest::Hashing {
+        if let Some(hashing) = self.nix_hashing.get() {
+            return hashing;
+        }
+        // Starting the worker reads cgroup files and can suspend this fiber.
+        let _init = self.nix_hashing_init.lock();
         self.nix_hashing.get_or_init(crate::nixmanifest::Hashing::start)
     }
 
@@ -496,6 +505,7 @@ struct Prepared {
     /// `env` before [`build_paths`] mapped its directories into the sandbox.
     unmapped: BTreeMap<String, String>,
     channel: Option<&'static str>,
+    shell: &'static str,
 }
 
 fn prepare(d: &Arc<Daemon>, c: &Arc<Client>, snapshot: Arc<Snapshot>) -> Result<Prepared> {
@@ -513,7 +523,13 @@ fn prepare(d: &Arc<Daemon>, c: &Arc<Client>, snapshot: Arc<Snapshot>) -> Result<
     let (dd, snap, uid, gid, files) = (d.clone(), snapshot.clone(), c.uid, c.gid, policy.flake.files.clone());
     let shell = if subcommand_pos(&c.args).is_some_and(|i| c.args[i] == "install") { "install" } else { "default" };
     let flake = crate::flake::resolve_shell(&dd, &snap, &dir, &files, (uid, gid), shell, &|| say(c, Wait::Toolchain))
-        .context("evaluating the build flake (name extra inputs under metadata.rargo.flake.files in Cargo.toml)")?;
+        .map_err(|error| {
+            if error.is::<crate::flake::ToolchainChannelError>() {
+                error
+            } else {
+                error.context("evaluating the build flake (name extra inputs under metadata.rargo.flake.files in Cargo.toml)")
+            }
+        })?;
     let mut links = Vec::new();
     for (at, tool) in [("/bin/sh", "sh"), ("/usr/bin/env", "env")] {
         if let Some(target) = flake.which(tool).or_else(|| if tool == "sh" { flake.which("bash") } else { None }) {
@@ -562,8 +578,26 @@ fn prepare(d: &Arc<Daemon>, c: &Arc<Client>, snapshot: Arc<Snapshot>) -> Result<
     if !vpath_starts_with(sandbox_cwd.as_bytes(), WORKTREE_AT) {
         bail!("the current directory `{}` is not inside the worktree `{}`", c.cwd, c.root);
     }
-    let channel = rustc_vv(d, c, &plan_base, &flake, &env, &sandbox_cwd)?.map(|vv| cargo_channel(&vv, env.get("RUSTC_BOOTSTRAP").map(String::as_str)));
-    Ok(Prepared { snapshot, parts, generation, policy, plan_base, flake, base: Arc::new(base), tr, sandbox_cwd, env, unmapped, channel })
+    let vv = rustc_vv(d, c, &plan_base, &flake, &env, &sandbox_cwd).map_err(|err| {
+        if missing_shell_rustc(&err)
+            && let Some(root) = crate::flake::source(&*snapshot, &dir, &files).root
+        {
+            return err.context(format!(
+                "the `{shell}` dev shell selected from `{}` could not find `rustc`; add the Rust toolchain to `devShells.<system>.{shell}` or the flake output that provides that shell",
+                root.join("flake.nix").display(),
+            ));
+        }
+        err
+    })?;
+    let channel = vv.map(|vv| cargo_channel(&vv, env.get("RUSTC_BOOTSTRAP").map(String::as_str)));
+    Ok(Prepared { snapshot, parts, generation, policy, plan_base, flake, base: Arc::new(base), tr, sandbox_cwd, env, unmapped, channel, shell })
+}
+
+const RUSTC_PROBE: &str = "rustc -vV (the channel cargo plans on)";
+
+fn missing_shell_rustc(err: &anyhow::Error) -> bool {
+    let missing = std::io::Error::from_raw_os_error(libc::ENOENT);
+    err.to_string() == format!("could not start `{RUSTC_PROBE}`: rargo: cannot execute `rustc`: {missing}")
 }
 
 const CHANNEL_VAR: &str = "__CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS";
@@ -599,7 +633,7 @@ fn rustc_vv(
         mkdirs: vec![],
         root_id: flake.id,
         discard: vec![],
-        label: "rustc -vV (the channel cargo plans on)".into(),
+        label: RUSTC_PROBE.into(),
     };
     let outcome = d
         .engine
@@ -1059,6 +1093,9 @@ fn run_request(d: &Arc<Daemon>, c: &Arc<Client>, keep: Option<&RefCell<Option<Bu
                 let first = prepared.is_none();
                 let ready = prepare(d, c, snapshot.clone())?;
                 if first {
+                    if let Some(warning) = ready.flake.git_warning(&*snapshot, ready.shell) {
+                        c.out.warn(&warning);
+                    }
                     phase(d, started, c, "worktree prepared");
                     remember_client(d, c)?;
                     // Resolve an unpinned registry install against the online index before planning from the cache.
@@ -1114,8 +1151,7 @@ fn run_request(d: &Arc<Daemon>, c: &Arc<Client>, keep: Option<&RefCell<Option<Bu
             Effect::ShowPlanFailure => {
                 let p = prepared.as_ref().expect("a plan failure follows a prepared worktree");
                 let (stdout, stderr) = plan_failure.take().expect("a plan failed");
-                c.out.raw_out(p.tr.text(&String::from_utf8_lossy(&stdout)).as_bytes());
-                c.out.err_text(&String::from_utf8_lossy(&stderr));
+                show_plan_failure(&c.out, &p.tr, &stdout, &stderr);
                 Vec::new()
             }
             Effect::End(End::Code(code)) => return Ok(Finish::Code(code)),
@@ -1524,6 +1560,12 @@ fn dep_manifest_dirs(units: &[rp::Unit], unit: usize) -> Vec<String> {
     dirs
 }
 
+fn show_plan_failure(out: &Output, tr: &Translator, stdout: &[u8], stderr: &[u8]) {
+    let out = out.derive(out.quiet, out.verbose, tr.clone());
+    out.raw_out(tr.text(&String::from_utf8_lossy(stdout)).as_bytes());
+    out.err_text(&String::from_utf8_lossy(stderr));
+}
+
 fn translated(tr: &Translator, data: &[u8]) -> Vec<u8> {
     match std::str::from_utf8(data) {
         Ok(s) => tr.text(s).into_bytes(),
@@ -1538,6 +1580,10 @@ struct TestObserver {
 }
 
 impl Observer for TestObserver {
+    fn cache_hit(&self) {
+        self.out.err_text(&format!("      Cached {} (pass `--no-cache` to run again)\n", self.label));
+    }
+
     fn wants_explanation(&self) -> bool {
         self.explain
     }
@@ -1602,9 +1648,13 @@ impl Run {
         }
     }
 
-    fn action_env(&self, cmd: &rp::Cmd) -> BTreeMap<Vec<u8>, Vec<u8>> {
-        let mut env: BTreeMap<Vec<u8>, Vec<u8>> =
-            self.base_env.iter().map(|(k, v)| (bytes(k), bytes(v))).collect();
+    fn action_env(&self, cmd: &rp::Cmd, kind: ActionKind) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let mut env: BTreeMap<Vec<u8>, Vec<u8>> = self
+            .base_env
+            .iter()
+            .filter(|(k, _)| !action_env_skips(kind, k, &self.policy))
+            .map(|(k, v)| (bytes(k), bytes(v)))
+            .collect();
         for (k, v) in &cmd.env {
             match v {
                 Some(v) => {
@@ -1772,7 +1822,7 @@ impl Run {
         let spec = ActionSpec {
             kind,
             argv,
-            env: self.action_env(&cmd),
+            env: self.action_env(&cmd, kind),
             cwd: bytes(cmd.cwd.as_deref().unwrap_or(&plan.cwd)),
             net: if u.kind == rp::UnitKind::RunScript && self.policy.build_script_network(&u.pkg_name, &u.manifest_path) {
                 NetMode::Host
@@ -1795,9 +1845,6 @@ impl Run {
         let parser_d = self.d.clone();
         let declared_env: Arc<dyn Fn(&ActionResult, &Store) -> Vec<String>> = match (&u.kind, script) {
             (rp::UnitKind::RunScript, Some(s)) => Arc::new(move |r, store| {
-                if !r.success() {
-                    return Vec::new();
-                }
                 let Ok(stdout) = store.read(&r.stdout) else { return Vec::new() };
                 match &*parser_d.parser.parse(&s, &stdout) {
                     Ok(o) => o.rerun_if_env_changed.clone(),
@@ -2347,6 +2394,9 @@ impl Run {
             rp::MessageFormat::Human | rp::MessageFormat::Short => true,
             rp::MessageFormat::Json { render_diagnostics, .. } => render_diagnostics,
         };
+        if let Some(target) = missing_target(&v) {
+            self.ui.borrow_mut().counts.entry(i).or_default().missing_target = Some(target);
+        }
         let diag = match (v.get("rendered").and_then(|r| r.as_str()), v.get("message").and_then(|m| m.as_str()), v.get("level").and_then(|l| l.as_str())) {
             (Some(rendered), Some(message), Some(level)) if v.get("children").is_some() => {
                 Some((rendered, message, level))
@@ -2554,6 +2604,9 @@ impl Run {
                 if let Some(hint) = library_hint(&u.pkg_name, &stderr, &stdout) {
                     self.c.out.note(&hint);
                 }
+                if let Some(hint) = tool_hint(&u.pkg_name, &stderr, &stdout) {
+                    self.c.out.note(&hint);
+                }
             }
             _ => {
                 let errors = match cnt.errors {
@@ -2578,6 +2631,11 @@ impl Run {
                     self.c.out.error(&format!(
                         "{what}\n\nCaused by:\n  process didn't exit successfully: {shown} ({status})"
                     ));
+                }
+                if let Some(target) = &cnt.missing_target {
+                    if !std::mem::replace(&mut self.ui.borrow_mut().said_missing_target, true) {
+                        self.c.out.note(&missing_target_hint(target));
+                    }
                 }
             }
         }
@@ -2751,6 +2809,21 @@ impl Run {
                 }
             }
         }
+        let delivered_exes = plan.roots.iter().copied().filter(|ri| plan.units[*ri as usize].executable.is_some() && !run_here.contains(ri));
+        for i in loaded_dylibs(&plan.units, delivered_exes) {
+            let u = &plan.units[i];
+            let Some((r, _)) = self.results[i].get() else { continue };
+            for o in &u.outputs {
+                let Some(MEntry::File { hash, exec, size }) = r.outputs.get(o.path.as_bytes()) else { continue };
+                if !matches!(o.flavor.as_str(), "Normal" | "Linkable") {
+                    continue;
+                }
+                push(&mut files, tr.path(&o.path), hash, *exec, *size, true);
+                if let Some(d) = &o.hardlink {
+                    push(&mut files, tr.path(d), hash, *exec, *size, false);
+                }
+            }
+        }
         let mut docs: BTreeMap<&[u8], (Hash, bool, u64)> = BTreeMap::new();
         for &i in &self.pd.facts.doc_order {
             let (Some(dir), Some((r, _))) = (&self.pd.facts.doc_dir[i], self.results[i].get()) else { continue };
@@ -2869,7 +2942,7 @@ impl Run {
                     let mut spec = ActionSpec {
                         kind: akind,
                         argv,
-                        env: self.action_env(&cmd),
+                        env: self.action_env(&cmd, akind),
                         cwd: bytes(cmd.cwd.as_deref().unwrap_or(&plan.cwd)),
                         net: if self.policy.test_network(&plan.units[*unit as usize].pkg_name) {
                             NetMode::Host
@@ -2922,8 +2995,8 @@ impl Run {
                         out.note(&nextest::ran_note(&format!("test of {}", plan.units[*unit as usize].desc), &outcome.result.stats));
                     }
                     let r = &outcome.result;
+                    self.apply_worktree_writes(&r.outputs);
                     if r.success() {
-                        self.apply_worktree_writes(&r.outputs);
                         continue;
                     }
                     let which = match kind {
@@ -2962,6 +3035,35 @@ impl Run {
         }
         Ok(Finish::Code(0))
     }
+}
+
+/// The `dylib` units the executables `exes` load at run time, which cargo leaves in the
+/// target directory and so must be delivered beside them: those they depend on, directly
+/// or through other libraries, but not through a build script.
+fn loaded_dylibs(units: &[rp::Unit], exes: impl Iterator<Item = u32>) -> Vec<usize> {
+    let mut stack: Vec<u32> = exes.collect();
+    let mut seen: std::collections::BTreeSet<u32> = stack.iter().copied().collect();
+    let mut found = Vec::new();
+    while let Some(i) = stack.pop() {
+        for d in &units[i as usize].deps {
+            let u = &units[d.unit as usize];
+            if u.kind != rp::UnitKind::Compile || !seen.insert(d.unit) {
+                continue;
+            }
+            if is_dylib(&u.target_json) {
+                found.push(d.unit as usize);
+            }
+            stack.push(d.unit);
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
+/// Whether a unit's target, as the plan records it, builds a Rust `dylib`.
+fn is_dylib(target_json: &str) -> bool {
+    let target: serde_json::Value = serde_json::from_str(target_json).unwrap_or_default();
+    target["crate_types"].as_array().is_some_and(|a| a.iter().any(|t| t.as_str() == Some("dylib")))
 }
 
 fn stock_fingerprint(exe: &str, pkg: &str) -> Option<String> {
@@ -3095,8 +3197,68 @@ fn library_hint(package: &str, stderr: &str, stdout: &str) -> Option<String> {
     })
 }
 
+/// The tools a build script looks for outside pkg-config, each with what its
+/// failure says and what a flake's dev shell needs to provide it.
+const TOOLS: [(&str, &str, &str); 2] = [
+    ("Could not find `protoc`", "protoc", "add `protobuf` to that shell's nativeBuildInputs"),
+    (
+        "Unable to find libclang",
+        "libclang",
+        "add `llvmPackages.libclang` to that shell's nativeBuildInputs and set `LIBCLANG_PATH = \"${pkgs.llvmPackages.libclang.lib}/lib\";` in it",
+    ),
+];
+
+fn tool_hint(package: &str, stderr: &str, stdout: &str) -> Option<String> {
+    let said = format!("{stderr}\n{stdout}");
+    let wanted: Vec<_> = TOOLS.iter().filter(|(sign, _, _)| said.contains(sign)).collect();
+    (!wanted.is_empty()).then(|| {
+        let names = wanted.iter().map(|(_, name, _)| format!("`{name}`")).collect::<Vec<_>>().join(" and ");
+        let fixes = wanted.iter().map(|(_, _, fix)| *fix).collect::<Vec<_>>().join("; ");
+        format!(
+            "the build script of `{package}` looked for {names}, which the build's flake does not provide; rargo builds in the dev shell of the project's flake.nix, or in its default flake when there is none, so installing it or setting environment variables on this machine does not help: {fixes} (see https://github.com/Clavigers/rargo2#toolchain-and-system-libraries)"
+        )
+    })
+}
+
+/// The target that a rustc diagnostic says is not installed: rustc's E0463
+/// for `std` or `core` carries the note "the `T` target may not be installed".
+fn missing_target(v: &serde_json::Value) -> Option<String> {
+    if v["code"]["code"].as_str() != Some("E0463") {
+        return None;
+    }
+    v["children"].as_array()?.iter().find_map(|c| {
+        let m = c["message"].as_str()?;
+        let rest = m.strip_prefix("the `")?;
+        let (target, tail) = rest.split_once('`')?;
+        (tail == " target may not be installed").then(|| target.to_string())
+    })
+}
+
+fn missing_target_hint(target: &str) -> String {
+    format!(
+        "the build's toolchain lacks the `{target}` target, and `rustup target add` does not change it: rargo builds with the toolchain of the project's flake.nix, or of its default flake when there is none; add `targets = [\"{target}\"]` to the `[toolchain]` table of `rust-toolchain.toml` (with a `channel`, such as \"stable\"), or, with a flake.nix of your own, add the target to the Rust toolchain in its dev shell (see https://github.com/Clavigers/rargo2#toolchain-and-system-libraries)"
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn locked_plan_failure_prints_the_clients_lockfile_path() {
+        use rargo_proto::ServerMsg;
+
+        crate::io::sim::test(|| {
+            let (tx, mut rx) = crate::io::unbounded_channel();
+            let out = Output::new(tx, false, false);
+            let tr = Translator::new(vec![("/w".into(), "/home/me/project".into())]);
+            for verb in ["create", "update"] {
+                let diagnostic = format!("error: cannot {verb} the lock file /w/Cargo.lock because --locked was passed\n");
+                super::show_plan_failure(&out, &tr, b"", diagnostic.as_bytes());
+                let ServerMsg::Stderr(err) = rx.recv().unwrap() else { panic!("expected stderr") };
+                assert_eq!(String::from_utf8(err).unwrap(), diagnostic.replace("/w/", "/home/me/project/"));
+            }
+        });
+    }
+
     /// What a test printing `line` shows the user, when the tested package's
     /// manifest is `manifest_path`, the client's worktree `/home/me/project` and
     /// its cargo home `/home/me/.cargo`.
@@ -3204,6 +3366,60 @@ mod tests {
     }
 
     #[test]
+    fn an_executable_brings_the_dylibs_it_loads_however_deep_but_not_those_of_build_scripts() {
+        let unit = |kind: &str, crate_type: &str, deps: &[(u32, bool)]| -> rp::Unit {
+            let deps: Vec<serde_json::Value> = deps.iter().map(|(u, r)| serde_json::json!({"unit": u, "only_rmeta": r})).collect();
+            let target = serde_json::json!({"kind": [crate_type], "crate_types": [crate_type], "name": "p"}).to_string();
+            serde_json::from_value(serde_json::json!({
+                "kind": kind, "cmd": null, "deps": deps, "outputs": [], "rmeta_early": false, "needs_objects": false,
+                "pkg": "p", "pkg_id": "p", "pkg_name": "p", "pkg_version": "0.1.0", "desc": "p", "verb": "Compiling",
+                "is_local": true, "repository": null, "show_warnings": true, "fix_hint": null, "pkg_spec": "",
+                "manifest_path": "/w/Cargo.toml", "target_json": target, "profile_json": "", "features": [],
+                "executable": null, "script": null, "script_metas": [], "scrape_can_fail": false,
+            }))
+            .unwrap()
+        };
+        let units = [
+            unit("Compile", "dylib", &[]),
+            unit("Compile", "rlib", &[(0, true)]),
+            unit("Compile", "dylib", &[]),
+            unit("Compile", "bin", &[(2, false)]),
+            unit("RunScript", "bin", &[(3, false)]),
+            unit("Compile", "bin", &[(1, false), (4, false)]),
+            unit("Compile", "cdylib", &[]),
+            unit("Compile", "proc-macro", &[]),
+            unit("Compile", "bin", &[(6, false), (7, false)]),
+        ];
+        assert_eq!(loaded_dylibs(&units, [5].into_iter()), [0], "a dylib behind an rlib, as bevy_dylib behind bevy, but not one a build script loads");
+        assert!(loaded_dylibs(&units, [8].into_iter()).is_empty(), "cdylibs and proc macros are not loaded by the executable");
+        assert_eq!(loaded_dylibs(&units, [5, 3].into_iter()), [0, 2]);
+    }
+
+    #[test]
+    fn a_compile_that_failed_for_want_of_its_target_is_told_to_name_it_in_the_toolchain() {
+        let e0463 = r#"{"$message_type":"diagnostic","message":"can't find crate for `std`","code":{"code":"E0463","explanation":null},"level":"error","spans":[],"children":[{"message":"the `wasm32-unknown-unknown` target may not be installed","code":null,"level":"note","spans":[],"children":[],"rendered":null},{"message":"consider downloading the target with `rustup target add wasm32-unknown-unknown`","code":null,"level":"help","spans":[],"children":[],"rendered":null}],"rendered":"error[E0463]: can't find crate for `std`\n"}"#;
+        let v: serde_json::Value = serde_json::from_str(e0463).unwrap();
+        assert_eq!(super::missing_target(&v).as_deref(), Some("wasm32-unknown-unknown"));
+        let hint = super::missing_target_hint("wasm32-unknown-unknown");
+        assert!(hint.contains(r#"targets = ["wasm32-unknown-unknown"]"#) && hint.contains("rust-toolchain.toml") && hint.contains("flake.nix") && hint.contains("rustup target add"), "{hint}");
+        let other_crate = r#"{"message":"can't find crate for `serde`","code":{"code":"E0463"},"level":"error","children":[],"rendered":"x"}"#;
+        assert_eq!(super::missing_target(&serde_json::from_str(other_crate).unwrap()), None);
+    }
+
+    #[test]
+    fn a_build_script_that_failed_for_want_of_protoc_or_libclang_is_told_how_a_flake_provides_them() {
+        let protoc = "  called `Result::unwrap()` on an `Err` value: Custom { kind: NotFound, error: \"Could not find `protoc`. If `protoc` is installed, try setting the `PROTOC` environment variable to the path of the `protoc` binary. To install it on Debian, run `apt-get install protobuf-compiler`.\" }\n";
+        let hint = super::tool_hint("bg", protoc, "").expect("a hint");
+        assert!(hint.contains("`bg`") && hint.contains("`protoc`") && hint.contains("`protobuf`") && hint.contains("flake.nix") && !hint.contains("libclang"), "{hint}");
+        let clang = "  Unable to find libclang: \"couldn't find any valid shared libraries matching: ['libclang.so'], set the `LIBCLANG_PATH` environment variable to a path where one of these files can be found (invalid: [])\"\n";
+        let hint = super::tool_hint("librocksdb-sys", "", clang).expect("a hint from stdout too");
+        assert!(hint.contains("`libclang`") && hint.contains("llvmPackages.libclang") && hint.contains("LIBCLANG_PATH") && !hint.contains("protobuf"), "{hint}");
+        let both = super::tool_hint("x", protoc, clang).expect("a hint");
+        assert!(both.contains("`protoc` and `libclang`"), "{both}");
+        assert_eq!(super::tool_hint("cc-sys", "  error: linker `cc` not found\n", ""), None);
+    }
+
+    #[test]
     fn a_build_script_that_failed_for_want_of_a_system_library_is_told_where_libraries_come_from() {
         let udev = "  thread 'main' panicked at libudev-sys-0.1.4/build.rs:38:41:\n  pkg-config exited with status code 1\n  > PKG_CONFIG_ALLOW_SYSTEM_LIBS=1 pkg-config --libs --cflags libudev\n\n  The system library `libudev` required by crate `libudev-sys` was not found.\n  Package libudev was not found in the pkg-config search path.\n  Perhaps you should add the directory containing `libudev.pc'\n";
         assert_eq!(super::missing_libraries(udev), ["libudev"], "one library named three ways is one library");
@@ -3225,6 +3441,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn only_a_missing_shell_rustc_gets_flake_toolchain_guidance() {
+        let failure = |program, errno| anyhow!(
+            "could not start `{RUSTC_PROBE}`: rargo: cannot execute `{program}`: {}",
+            std::io::Error::from_raw_os_error(errno),
+        );
+        assert!(missing_shell_rustc(&failure("rustc", libc::ENOENT)));
+        assert!(!missing_shell_rustc(&failure("rustc", libc::EACCES)));
+        assert!(!missing_shell_rustc(&failure("/custom/rustc", libc::ENOENT)));
+        assert!(!missing_shell_rustc(&anyhow!("could not start `{RUSTC_PROBE}`: rargo: sandbox setup failed")));
+    }
 
     #[test]
     fn cargo_plans_on_the_channel_of_the_flake_s_rustc() {

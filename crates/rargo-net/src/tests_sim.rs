@@ -78,6 +78,26 @@ fn check_bad_network(seeds: std::ops::Range<u64>) {
 }
 
 #[test]
+fn a_connection_the_server_forgot_closes_at_the_clients_next_packet() {
+    let ((), _) = sim::run(5, Net::default(), || {
+        let server_addr = "10.0.0.1:7000".parse().unwrap();
+        let server = Endpoint::bind(server_addr, true).expect("the server binds");
+        let client = Endpoint::bind("10.0.0.2:0".parse().unwrap(), false).expect("the client binds");
+        let conn = client.connect(server_addr).expect("the client connects");
+        conn.send(b"hello").expect("the message is queued");
+        let accepted = server.accept().expect("a client arrives");
+        assert_eq!(accepted.recv().expect("the message arrives"), b"hello");
+        server.forget(accepted.id);
+        let start = io::now();
+        conn.send(b"again").expect("the message is queued");
+        while !conn.is_closed() {
+            assert!(io::now() - start < std::time::Duration::from_secs(1), "the client hears at once that the server forgot it");
+            io::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+}
+
+#[test]
 fn files_live_in_memory() {
     sim::test(|| {
         use crate::io::file;
@@ -116,6 +136,20 @@ fn files_live_in_memory() {
         assert_eq!(file::metadata(dir.join("store/log")).unwrap().mode() & 0o777, 0o644, "a new file gets the usual umask");
         file::remove_dir_all(dir.join("store")).unwrap();
         assert!(!file::exists(dir.join("store")));
+    });
+}
+
+#[test]
+fn a_simulated_read_into_a_buffer_fills_its_front_and_hands_back_the_whole_buffer() {
+    sim::test(|| {
+        let dir = sim::tempdir();
+        io::file::write(dir.join("f"), b"hello").unwrap();
+        let fd = io::open_at(libc::AT_FDCWD, &dir.join("f"), libc::O_RDONLY, 0).unwrap();
+        let (buf, n) = io::read_into(fd, 1, vec![7; 8]).unwrap();
+        assert_eq!((n, &buf[..]), (4, &b"ello\x07\x07\x07\x07"[..]));
+        let (buf, n) = io::read_into(fd, 9, buf).unwrap();
+        assert_eq!((n, buf.len()), (0, 8), "a read past the end reads nothing");
+        io::close_fd(fd).unwrap();
     });
 }
 

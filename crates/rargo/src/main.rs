@@ -121,6 +121,11 @@ impl cli::World for Real {
         project::credential(host)
     }
 
+    fn auth_disabled(&self, host: &str) -> bool {
+        self.handle_signals();
+        project::server_status(host).is_ok_and(|info| info.get("auth").and_then(|a| a.as_bool()) == Some(false))
+    }
+
     fn nextest_version(&self) -> Option<String> {
         self.handle_signals();
         own_nextest_version()
@@ -151,6 +156,10 @@ pub fn plain_cause(why: &str) -> String {
 /// The one line a command ends with when the kernel gives rargo no io_uring, and what still works.
 fn ring_refused_text(why: &str) -> String {
     format!("error: rargo cannot run on this machine: {why}\n       RARGO_FALLBACK=cargo builds with plain cargo meanwhile\n")
+}
+
+fn unreachable_reason(server: &str, why: &str) -> String {
+    format!("cannot reach the rargo server at {server} ({})", plain_cause(why))
 }
 
 fn unreachable_text(server: &str, why: &str) -> String {
@@ -428,14 +437,25 @@ fn relay(reply: LocalReply, cfg: &Config, raw: &[OsString]) {
         }
         LocalReply::Exit(code) => io::process::exit(code),
         LocalReply::Exec(e) => exec(e),
-        LocalReply::Unreachable(why) => fall_back_or_end(&unreachable_text(&cfg.server, &why), raw),
-        LocalReply::Refused(text) => fall_back_or_end(&text, raw),
+        LocalReply::Unreachable(why) => fall_back_or_end(&unreachable_reason(&cfg.server, &why), &unreachable_text(&cfg.server, &why), raw),
+        LocalReply::Refused(text) => fall_back_or_end(&refused_reason(&cfg.server, cfg.secret.is_some()), &text, raw),
     }
 }
 
-/// When rargo cannot build here, plain cargo builds instead under RARGO_FALLBACK=cargo; otherwise the command ends with `text`.
-fn fall_back_or_end(text: &str, raw: &[OsString]) -> ! {
+/// Why a build falls back when the server refused this machine, in a few words.
+fn refused_reason(server: &str, had_token: bool) -> String {
+    if had_token {
+        format!("the rargo server at {server} does not accept this machine's token")
+    } else {
+        format!("this machine is not authenticated to the rargo server at {server}")
+    }
+}
+
+/// When rargo cannot build here, plain cargo builds instead under RARGO_FALLBACK=cargo, saying so and
+/// `reason` first; otherwise the command ends with `text`.
+fn fall_back_or_end(reason: &str, text: &str, raw: &[OsString]) -> ! {
     if io::env::var_os("RARGO_FALLBACK").is_some_and(|v| v == "cargo") {
+        eprintln!("{}", cli::fallback_note(reason));
         passthrough(raw);
     }
     eprint!("{text}");
@@ -505,6 +525,14 @@ fn main() {
             }
             passthrough(&raw)
         }
+        cli::Plan::Fallback(reason) => {
+            eprintln!("{}", cli::fallback_note(&reason));
+            passthrough(&raw)
+        }
+        cli::Plan::CargoDelegated => {
+            eprintln!("rargo: passing this command to local Cargo");
+            passthrough(&raw)
+        }
         cli::Plan::Print(text) => {
             println!("{text}");
             return;
@@ -537,6 +565,7 @@ fn main() {
             && let Some((name, path, source)) = outside_config_dependency(root, &configs)
         {
             fall_back_or_end(
+                &format!("path dependency `{name}` in {source} is outside the synced worktree"),
                 &format!(
                     "error: path dependency `{name}` in {source} points to `{}`, outside the synced worktree `{}`\n         move the dependency inside the worktree and update its path, or run with RARGO_FALLBACK=cargo to build locally\n",
                     path.display(),
@@ -549,6 +578,7 @@ fn main() {
             && let Some((name, path)) = outside_path_dependency(&root, &manifest)
         {
             fall_back_or_end(
+                &format!("path dependency `{name}` is outside the synced worktree"),
                 &format!(
                     "error: path dependency `{name}` points to `{path}`, outside the synced worktree `{}`\n         move the dependency inside the worktree and update its path, or run with RARGO_FALLBACK=cargo to build locally\n",
                     root.display(),
@@ -571,7 +601,7 @@ fn main() {
     };
     let cache = cache_dir();
     if let Some(why) = io::unavailable() {
-        fall_back_or_end(&ring_refused_text(&why), &raw);
+        fall_back_or_end(&format!("rargo cannot run on this machine: {why}"), &ring_refused_text(&why), &raw);
     }
     through_daemon(cfg, cache, req, &raw)
 }
@@ -840,8 +870,15 @@ fn passthrough(args: &[OsString]) -> ! {
 /// is made here.
 fn enter_namespace(binds: &[(String, String)]) -> std::io::Result<()> {
     if namespace::unshare(libc::CLONE_NEWNS).is_err() {
+<<<<<<< HEAD
         namespace::in_child(|| own_user_namespace().and_then(|()| build_namespace(binds)))?;
         own_user_namespace()?;
+=======
+        namespace::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS)?;
+        namespace::write_proc("/proc/self/setgroups", "deny")?;
+        namespace::write_proc("/proc/self/uid_map", &format!("{uid} {uid} 1"))?;
+        namespace::write_proc("/proc/self/gid_map", &format!("{gid} {gid} 1"))?;
+>>>>>>> origin/main
     }
     build_namespace(binds)
 }
@@ -936,32 +973,55 @@ fn exec(e: ExecRequest) -> ! {
     io::on_this_thread(|| exec_here(e))
 }
 
-fn exec_here(mut e: ExecRequest) -> ! {
-    e.binds.retain(|(real, _)| Path::new(real).ring_exists());
-    if e.binds.is_empty() {
-    } else if let Err(err) = enter_namespace(&e.binds) {
-        if io::env::var_os("RARGO_QUIET_NS").is_none() {
-            eprintln!(
-                "warning: cannot create a mount namespace ({err}); running without it. \
-                 Paths compiled into the program (such as CARGO_MANIFEST_DIR) will point to `{}`.",
-                e.binds.first().map(|b| b.1.as_str()).unwrap_or("/w")
-            );
-        }
-        e.program = to_real(&e.program, &e.binds);
+fn exec_command(e: &ExecRequest, local_cargo: impl Fn() -> Option<PathBuf>) -> io::process::Command {
+    let mut cmd = io::process::Command::new(&e.program);
+    cmd.args(&e.args).current_dir(&e.cwd);
+    for (key, value) in &e.env {
+        match (key.as_str(), value) {
+            // The planner's Cargo path belongs to the build server.
+            ("CARGO", Some(_)) => match local_cargo() {
+                Some(path) => cmd.env(key, Path::new(&e.cwd).join(path)),
+                None => cmd.env_remove(key),
+            },
+            (_, Some(value)) => cmd.env(key, value),
+            (_, None) => cmd.env_remove(key),
+        };
+    }
+    cmd
+}
+
+/// Gives the request the client's paths where the program would otherwise see the namespace's.
+/// The program itself is always started by its real path, which the namespace still shows, so
+/// that its `current_exe()` and `argv[0]` name a file that exists once it has exited; its
+/// environment keeps the namespace's paths unless there is no namespace.
+fn to_client(e: &mut ExecRequest, namespaced: bool) {
+    e.program = to_real(&e.program, &e.binds);
+    if !namespaced {
         for (_, v) in e.env.iter_mut() {
             if let Some(v) = v {
                 *v = to_real(v, &e.binds);
             }
         }
     }
-    let mut cmd = io::process::Command::new(&e.program);
-    cmd.args(&e.args).current_dir(&e.cwd);
-    for (k, v) in &e.env {
-        match v {
-            Some(v) => cmd.env(k, v),
-            None => cmd.env_remove(k),
-        };
-    }
+}
+
+fn exec_here(mut e: ExecRequest) -> ! {
+    e.binds.retain(|(real, _)| Path::new(real).ring_exists());
+    let namespaced = match if e.binds.is_empty() { Ok(()) } else { enter_namespace(&e.binds) } {
+        Ok(()) => true,
+        Err(err) => {
+            if io::env::var_os("RARGO_QUIET_NS").is_none() {
+                eprintln!(
+                    "warning: cannot create a mount namespace ({err}); running without it. \
+                     Paths compiled into the program (such as CARGO_MANIFEST_DIR) will point to `{}`.",
+                    e.binds.first().map(|b| b.1.as_str()).unwrap_or("/w")
+                );
+            }
+            false
+        }
+    };
+    to_client(&mut e, namespaced);
+    let mut cmd = exec_command(&e, real_cargo);
     let err = cmd.exec();
     let file = Path::new(&e.cwd).join(&e.program);
     let mut head = Vec::new();
@@ -1024,6 +1084,22 @@ mod tests {
     }
 
     #[test]
+    fn a_fallback_build_says_on_one_line_why_it_builds_locally() {
+        assert_eq!(
+            cli::fallback_note(&super::unreachable_reason("127.0.0.1:1", "Connection refused (os error 111)")),
+            "rargo: cannot reach the rargo server at 127.0.0.1:1 (connection refused); building locally (RARGO_FALLBACK=cargo)"
+        );
+        assert_eq!(
+            cli::fallback_note(&super::refused_reason("127.0.0.1:24317", false)),
+            "rargo: this machine is not authenticated to the rargo server at 127.0.0.1:24317; building locally (RARGO_FALLBACK=cargo)"
+        );
+        assert_eq!(
+            super::refused_reason("b.example:7459", true),
+            "the rargo server at b.example:7459 does not accept this machine's token"
+        );
+    }
+
+    #[test]
     fn a_kernel_that_refuses_io_uring_ends_the_command_with_one_error_line_naming_the_fix_and_the_fallback() {
         let why = io::refusal(&std::io::Error::from_raw_os_error(libc::EPERM)).expect("EPERM is a refusal");
         let text = super::ring_refused_text(why);
@@ -1036,6 +1112,51 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn local_run_uses_client_cargo_instead_of_the_planners_path() {
+        let request = ExecRequest {
+            program: "target/debug/xtask".into(),
+            args: Vec::new(),
+            env: vec![
+                ("CARGO".into(), Some("/rargo/cargo".into())),
+                ("CARGO_MANIFEST_DIR".into(), Some("/w".into())),
+            ],
+            cwd: "/checkout".into(),
+            binds: Vec::new(),
+        };
+
+        for (cargo, expected) in [
+            (Some(PathBuf::from("/tools/bin/cargo")), Some("/tools/bin/cargo")),
+            (Some(PathBuf::from("tools/cargo")), Some("/checkout/tools/cargo")),
+            (None, None),
+        ] {
+            let mut command = exec_command(&request, || cargo.clone());
+            let env: std::collections::BTreeMap<_, _> = command.std_mut().get_envs().collect();
+            assert_eq!(env[std::ffi::OsStr::new("CARGO")], expected.map(std::ffi::OsStr::new));
+            assert_eq!(env[std::ffi::OsStr::new("CARGO_MANIFEST_DIR")], Some(std::ffi::OsStr::new("/w")));
+        }
+    }
+
+    #[test]
+    fn a_run_program_is_started_by_its_real_path_whether_or_not_there_is_a_namespace() {
+        let request = || ExecRequest {
+            program: "/w/target/debug/app".into(),
+            args: Vec::new(),
+            env: vec![("CARGO_MANIFEST_DIR".into(), Some("/w".into()))],
+            cwd: "/home/me/app/src".into(),
+            binds: vec![("/home/me/app".into(), "/w".into()), ("/home/me/.cargo".into(), "/c".into())],
+        };
+        for (namespaced, manifest_dir) in [(true, "/w"), (false, "/home/me/app")] {
+            let mut e = request();
+            to_client(&mut e, namespaced);
+            assert_eq!(e.program, "/home/me/app/target/debug/app", "namespaced: {namespaced}");
+            assert_eq!(e.env, vec![("CARGO_MANIFEST_DIR".to_string(), Some(manifest_dir.to_string()))]);
+        }
+        let mut e = ExecRequest { program: "target/debug/app".into(), ..request() };
+        to_client(&mut e, true);
+        assert_eq!(e.program, "target/debug/app");
+    }
 
     #[test]
     fn path_dependencies_must_stay_inside_the_synced_worktree() {

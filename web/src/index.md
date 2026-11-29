@@ -57,6 +57,8 @@ Now, the rargo client knows which rargo server it should send actions requests t
 The Farm lets in the people its owner has let in. `rargo auth` opens a page that asks you to prove you are one of them. If you need access, [open a request on GitHub](https://github.com/sadosystems/rargo/issues/new?title=Request%20access%20to%20the%20Rargo%20Farm) with your GitHub username. You can also skip the Farm: [a server of your own](/reference#a-server) is one command, and `rargo @HOST` puts it in the same user config file.
 </aside>
 
+If your project has no `flake.nix` or Rust toolchain file, rargo builds it with the pinned nightly Rust in its default shell. To use stable Rust, add a [`rust-toolchain.toml` file](/reference#what-builds-can-see) to your workspace.
+
 Once you are authenti&shy;cated with the server, you can run any cargo command with rargo, the work will be done on the public farm and the result will be streamed back.
 
 <cmd-list>
@@ -66,7 +68,7 @@ Once you are authenti&shy;cated with the server, you can run any cargo command w
 </cmd-list>
 
 <aside>
-What the Farm builds links against the Farm's own C library, from the Nix store. To run it on your machine, with `rargo run` or straight from `target/`, you need [Nix](https://nixos.org/download/) installed. The first `rargo run` fetches the library into your store; after that the program runs either way.
+What the Farm builds links against the Farm's own C library, from the Nix store. To run it on your machine, with `rargo run` or straight from `target/`, you need [Nix](https://nixos.org/download/) installed. The first `rargo run` fetches the library into your store; after that the program runs either way. Paths compiled into a program, `env!("CARGO_MANIFEST_DIR")` and whatever macros such as `include_dir!` or `sqlx::migrate!` derive from it, name `/w`, which is your checkout only under `rargo run`. A program that finds its files that way must be started with `rargo run`, and reports those paths as `/w/...`; a program that does not use such paths also runs straight from `target/`. The path compiled in by `env!("CARGO")` points to the Farm’s Cargo in its Nix store and may be missing on your machine. To launch Cargo from your program, read `CARGO` at runtime with `std::env::var_os("CARGO")`. When Cargo is installed locally, `rargo run` sets that variable to its path.
 </aside>
 
 

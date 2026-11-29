@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 pub const ROUTED: &[&str] =
     &["build", "b", "check", "c", "clippy", "test", "t", "run", "r", "doc", "d", "bench", "rustc", "rustdoc", "nextest"];
 
-pub const TOKEN_COMMANDS: &[&str] = &["invite", "create", "tokens", "revoke", "allow", "disallow"];
+pub const TOKEN_COMMANDS: &[&str] = &["invite", "create", "tokens", "revoke", "revoke-invite", "allow", "disallow"];
 
 pub const AUTH_HELP: &str = "rargo auth [HOST]            get this machine a token for your server (or HOST), confirmed in a browser\n\
      rargo auth --token T [HOST]  store a token an administrator made (rargod token create)\n\
@@ -18,11 +18,15 @@ pub const AUTH_HELP: &str = "rargo auth [HOST]            get this machine a tok
      rargo auth invite [--user NAME] [--admin] [--days N] [--uses N] [--token-days N]\n\
      rargo auth create --user NAME [--admin] [--days N]\n\
      rargo auth tokens\n\
-     rargo auth revoke ID-OR-USER\n\
+     rargo auth revoke ID-OR-USER (administrators also withdraw invitations for USER)\n\
+     rargo auth revoke-invite INVITATION-ID (ID from the token list)\n\
      rargo auth allow GITHUB-LOGIN [--admin]\n\
      rargo auth disallow GITHUB-LOGIN";
 
 pub const STATUS_HELP: &str = "Usage: rargo status\n\nShow your server, account, daemon, mount and versions.";
+
+const TEST_CACHE_HELP: &str = "rargo can replay passing test results from its server cache.\n\
+     Pass --no-cache before -- to run the selected tests and doctests again.\n";
 
 pub const BANNER: &str = "Usage: rargo [CARGO COMMAND...]\n\n\
      rargo runs cargo, with build, check, clippy, test, run, doc, bench and nextest done on your rargo server.\n\n\
@@ -31,6 +35,7 @@ pub const BANNER: &str = "Usage: rargo [CARGO COMMAND...]\n\n\
      auth             Get, show or remove this machine's token for your server (`rargo help auth`)\n    \
      status           Show your server, account, daemon, mount and versions\n    \
      --rargo-version  Print rargo's version and protocol\n\n\
+     Use `rargo test --no-cache` to run tests and doctests again instead of replaying cached results.\n\n\
      Cargo's help follows.\n";
 
 /// Whether help may carry colour: `CARGO_TERM_COLOR` decides when it says always or never, then `NO_COLOR`, then the terminal.
@@ -83,6 +88,8 @@ pub trait World {
     fn cwd(&self) -> PathBuf;
     fn is_file(&self, path: &Path) -> bool;
     fn holder(&self, host: &str, token: &str) -> Result<Option<String>, String>;
+    /// Whether the server says it has authentication disabled, so `rargo auth` has nothing to do there.
+    fn auth_disabled(&self, host: &str) -> bool;
 }
 
 fn var<'a>(w: &'a impl World, name: &str) -> Option<&'a str> {
@@ -142,6 +149,9 @@ pub enum Auth {
 pub enum Plan {
     /// Run cargo, first printing `banner` if there is one.
     Cargo { release: bool, banner: Option<String> },
+    CargoDelegated,
+    /// Run cargo because RARGO_FALLBACK=cargo is set and rargo cannot build remotely, for the reason given.
+    Fallback(String),
     Print(String),
     Status,
     StopDaemons,
@@ -150,6 +160,11 @@ pub enum Plan {
     Auth(Auth),
     Daemon(OsString),
     Remote { config: Config, args: Vec<String>, vars: Vec<(String, String)>, kind: &'static str },
+}
+
+/// The line printed before plain cargo builds in place of the server under RARGO_FALLBACK=cargo.
+pub fn fallback_note(reason: &str) -> String {
+    format!("rargo: {reason}; building locally (RARGO_FALLBACK=cargo)")
 }
 
 fn die(msg: impl std::fmt::Display) -> Plan {
@@ -186,6 +201,12 @@ pub fn plan(w: &impl World, argv0: Option<&OsStr>, raw: &[OsString]) -> Plan {
     let alone = |names: &[&str]| !cargo_link && raw.len() == 1 && first.and_then(OsStr::to_str).is_some_and(|a| names.contains(&a));
     let banner = if (raw.is_empty() && !cargo_link) || alone(&["--help", "-h", "help"]) {
         Some(BANNER.to_string())
+    } else if !cargo_link
+        && (matches!(first.and_then(OsStr::to_str), Some("test" | "t"))
+            && raw.iter().take_while(|a| *a != "--").any(|a| a == "--help" || a == "-h")
+            || first.is_some_and(|a| a == "help") && matches!(second, Some("test" | "t")) && raw.len() == 2)
+    {
+        Some(TEST_CACHE_HELP.into())
     } else if alone(&["--version", "-V"]) {
         Some(version())
     } else {
@@ -222,6 +243,7 @@ pub fn plan(w: &impl World, argv0: Option<&OsStr>, raw: &[OsString]) -> Plan {
     }
     let (args, kind) = match route(raw, token_command) {
         Route::Local { release } => return Plan::Cargo { release, banner },
+        Route::CargoDelegated => return Plan::CargoDelegated,
         Route::Usage(text) => return Plan::Fail { text, code: 2 },
         Route::Remote { args, kind } => (args, kind),
     };
@@ -246,7 +268,7 @@ pub fn plan(w: &impl World, argv0: Option<&OsStr>, raw: &[OsString]) -> Plan {
     };
     if config.secret.is_none() && !is_loopback(&config.server) && matches!(kind, "admin" | "drift" | "build") {
         if kind == "build" && var(w, "RARGO_FALLBACK") == Some("cargo") {
-            return Plan::Cargo { release: false, banner: None };
+            return Plan::Fallback(format!("this machine is not authenticated to {}", config.host));
         }
         return die(format!(
             "this machine is not authenticated to {}: run `rargo auth`, which also says how to get access if the server has not let you in yet",
@@ -341,7 +363,11 @@ pub fn named(w: &impl World, host: &str, path: &Path) -> String {
     let mut text = format!("{} now names `{host}` as your rargo server.", path.display());
     if host.contains(':') || w.resolve(host).is_ok() {
         if w.credential(host).is_none() && var(w, "RARGO_TOKEN").is_none() {
-            text.push_str("\nNext: `rargo auth`, then `rargo build`.");
+            if w.auth_disabled(host) {
+                text.push_str("\nThis server has authentication disabled. Next: `rargo build`.");
+            } else {
+                text.push_str("\nNext: `rargo auth`, then `rargo build`.");
+            }
         }
     } else {
         text.push_str(&format!("\nwarning: no rargo server answers for `{host}` right now (https://{host}/.well-known/rargo.json)"));
@@ -421,6 +447,7 @@ pub fn auth_status(w: &impl World, host: &str, from: Option<&HostFrom>) -> Strin
     text.push_str(&match w.credential(host) {
         Some(c) if c.name.is_empty() => format!("{host} (server {server}): authenticated (token {})", c.id),
         Some(c) => format!("{host} (server {server}): authenticated as {} (token {})", c.name, c.id),
+        None if w.auth_disabled(host) => format!("{host} (server {server}): authentication disabled; nothing needs doing"),
         None => format!("{host} (server {server}): not authenticated; run `rargo auth`"),
     });
     text
@@ -452,13 +479,14 @@ pub fn removed(host: &str, revoked: Result<bool, String>) -> (String, Option<Str
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
     Local { release: bool },
+    CargoDelegated,
     Usage(String),
     Remote { args: Vec<String>, kind: &'static str },
 }
 
 fn route(raw: &[OsString], token_command: bool) -> Route {
     let Ok(mut args) = raw.iter().map(|a| a.clone().into_string()).collect::<Result<Vec<_>, _>>() else {
-        return Route::Local { release: false };
+        return Route::CargoDelegated;
     };
     if args.first().is_some_and(|arg| arg.starts_with('+')) {
         args.remove(0);
@@ -513,12 +541,17 @@ fn route(raw: &[OsString], token_command: bool) -> Route {
                 });
                 return Route::Local { release: !read_only };
             }
-            _ => return Route::Local { release: false },
+            Some("help") | None => return Route::Local { release: false },
+            Some(_) => return Route::CargoDelegated,
         }
         if subcommand(&args) != Some("nextest")
             && args.iter().take_while(|a| *a != "--").any(|a| a == "--help" || a == "-h" || a == "--version" || a == "-V")
         {
             return Route::Local { release: false };
+        }
+        // `clippy --fix` writes its fixes into your sources, so it runs where they are, as `rargo fix` does.
+        if subcommand(&args) == Some("clippy") && args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--fix") {
+            return Route::CargoDelegated;
         }
         if args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--unit-graph") {
             return Route::Usage("error: rargo does not support --unit-graph for remote builds; use local Cargo to get a unit graph with local paths".into());
@@ -571,6 +604,7 @@ mod tests {
         cwd: PathBuf,
         files: Vec<PathBuf>,
         holders: Vec<(String, Result<Option<String>, String>)>,
+        open: Vec<String>,
         asked: RefCell<Vec<String>>,
     }
 
@@ -588,6 +622,7 @@ mod tests {
             cwd: "/w/app/src".into(),
             files: vec!["/w/app/Cargo.toml".into()],
             holders: Vec::new(),
+            open: Vec::new(),
             asked: RefCell::new(Vec::new()),
         }
     }
@@ -643,6 +678,11 @@ mod tests {
         fn holder(&self, host: &str, token: &str) -> Result<Option<String>, String> {
             self.asked.borrow_mut().push(format!("holder {host}"));
             self.holders.iter().find(|(t, _)| t == token).map_or(Ok(None), |(_, h)| h.clone())
+        }
+
+        fn auth_disabled(&self, host: &str) -> bool {
+            self.asked.borrow_mut().push(format!("auth_disabled {host}"));
+            self.open.iter().any(|h| h == host)
         }
 
         fn nextest_version(&self) -> Option<String> {
@@ -704,7 +744,7 @@ mod tests {
             (None, vec!["status", "--help"], fake(&[]), Plan::Print(STATUS_HELP.into())),
             (None, vec!["status", "x"], fake(&[]), fail("usage: rargo status")),
             (None, vec!["status", "-h", "x"], fake(&[]), fail("usage: rargo status")),
-            (Some("/usr/bin/cargo"), vec!["status"], fake(&[]), cargo.clone()),
+            (Some("/usr/bin/cargo"), vec!["status"], fake(&[]), Plan::CargoDelegated),
             (Some("rargo"), vec!["-h"], fake(&[]), Plan::Cargo { release: false, banner: Some(BANNER.into()) }),
             (None, vec!["--help"], fake(&[]), Plan::Cargo { release: false, banner: Some(BANNER.into()) }),
             (None, vec![], fake(&[]), Plan::Cargo { release: false, banner: Some(BANNER.into()) }),
@@ -715,6 +755,9 @@ mod tests {
             (None, vec!["help"], fake(&[]), Plan::Cargo { release: false, banner: Some(BANNER.into()) }),
             (None, vec!["help", "auth"], fake(&[]), Plan::Print(AUTH_HELP.into())),
             (None, vec!["help", "status"], fake(&[]), Plan::Print(STATUS_HELP.into())),
+            (None, vec!["test", "--help"], fake(&[]), Plan::Cargo { release: false, banner: Some(TEST_CACHE_HELP.into()) }),
+            (None, vec!["t", "-h"], fake(&[]), Plan::Cargo { release: false, banner: Some(TEST_CACHE_HELP.into()) }),
+            (None, vec!["help", "test"], fake(&[]), Plan::Cargo { release: false, banner: Some(TEST_CACHE_HELP.into()) }),
             (None, vec!["help", "build"], fake(&[]), cargo.clone()),
             (Some("cargo"), vec!["help", "auth"], fake(&[]), cargo.clone()),
             (None, vec!["--version"], fake(&[]), Plan::Cargo { release: false, banner: Some(version()) }),
@@ -748,6 +791,7 @@ mod tests {
             (None, vec!["auth", "a", "b"], fake(&[]), fail("unexpected `b` (see `rargo auth --help`)")),
             (None, vec!["auth", "tokens"], fake(&[]), remote(&["__token", "list"], &[], "admin")),
             (None, vec!["auth", "revoke", "bob"], fake(&[]), remote(&["__token", "revoke", "bob"], &[], "admin")),
+            (None, vec!["auth", "revoke-invite", "abc"], fake(&[]), remote(&["__token", "revoke-invite", "abc"], &[], "admin")),
             (None, vec!["auth", "invite", "--admin"], fake(&[]), remote(&["__token", "invite", "--admin"], &[], "admin")),
             (None, vec!["--rargo-status"], fake(&[]), remote(&["__status"], &[], "admin")),
             (None, vec!["--rargo-settle", "x"], fake(&[]), remote(&["__settle"], &[], "admin")),
@@ -768,8 +812,13 @@ mod tests {
             (None, vec!["clean", "--dry-run"], fake(&[]), cargo.clone()),
             (None, vec!["clean", "--help"], fake(&[]), cargo.clone()),
             (None, vec!["check", "--version"], fake(&[]), cargo.clone()),
-            (None, vec!["test", "-h"], fake(&[]), cargo.clone()),
-            (None, vec!["metadata"], fake(&[]), cargo.clone()),
+            (None, vec!["test", "-h"], fake(&[]), Plan::Cargo { release: false, banner: Some(TEST_CACHE_HELP.into()) }),
+            (None, vec!["lint"], fake(&[]), Plan::CargoDelegated),
+            (None, vec!["xtask", "build"], fake(&[]), Plan::CargoDelegated),
+            (None, vec!["metadata"], fake(&[]), Plan::CargoDelegated),
+            (None, vec!["clippy", "--fix"], fake(&[]), Plan::CargoDelegated),
+            (None, vec!["+nightly", "clippy", "--all-targets", "--fix", "--allow-dirty", "-p", "x"], fake(&[]), Plan::CargoDelegated),
+            (None, vec!["clippy", "--", "--fix"], fake(&[]), remote(&["clippy", "--", "--fix"], &[], "build")),
             (None, vec!["build", "--unit-graph"], fake(&[]), usage("error: rargo does not support --unit-graph for remote builds; use local Cargo to get a unit graph with local paths")),
             (None, vec!["build", "--", "--unit-graph"], fake(&[]), remote(&["build", "--", "--unit-graph"], &[], "build")),
             (None, vec!["--color", "always", "b"], fake(&[]), remote(&["--color", "always", "b"], &[], "build")),
@@ -783,11 +832,11 @@ mod tests {
             (None, vec!["run"], fake(&[("RUSTUP_TOOLCHAIN", "1.70.0")]), fail("rargo cannot use `RUSTUP_TOOLCHAIN` for remote builds. Select Rust with `rust-toolchain.toml` when using the default flake, or in your project's `flake.nix`.")),
             (None, vec!["check"], fake(&[("RUSTUP_TOOLCHAIN", "")]), remote(&["check"], &[("RUSTUP_TOOLCHAIN", "")], "build")),
             (None, vec!["run", "--", "+nightly"], fake(&[]), remote(&["run", "--", "+nightly"], &[], "build")),
-            (None, vec!["+nightly", "metadata"], fake(&[("RUSTUP_TOOLCHAIN", "stable")]), cargo.clone()),
+            (None, vec!["+nightly", "metadata"], fake(&[("RUSTUP_TOOLCHAIN", "stable")]), Plan::CargoDelegated),
             (None, vec!["+nightly", "check"], fake(&[("RARGO_BYPASS", "1")]), cargo.clone()),
             (None, vec!["build"], fake(&[]).no_creds(), fail("this machine is not authenticated to h.example: run `rargo auth`, which also says how to get access if the server has not let you in yet")),
             (None, vec!["--rargo-gc"], fake(&[]).no_creds(), fail("this machine is not authenticated to h.example: run `rargo auth`, which also says how to get access if the server has not let you in yet")),
-            (None, vec!["build"], fake(&[("RARGO_FALLBACK", "cargo")]).no_creds(), Plan::Cargo { release: false, banner: None }),
+            (None, vec!["build"], fake(&[("RARGO_FALLBACK", "cargo")]).no_creds(), Plan::Fallback("this machine is not authenticated to h.example".into())),
             (None, vec!["--rargo-gc"], fake(&[("RARGO_FALLBACK", "cargo")]).no_creds(), fail("this machine is not authenticated to h.example: run `rargo auth`, which also says how to get access if the server has not let you in yet")),
             (None, vec!["--rargo-drift-check"], fake(&[]).no_creds(), fail("this machine is not authenticated to h.example: run `rargo auth`, which also says how to get access if the server has not let you in yet")),
             (None, vec!["--rargo-daemon-stop"], fake(&[("USER", "u")]).no_creds(), Plan::StopDaemons),
@@ -801,7 +850,7 @@ mod tests {
         }
         use std::os::unix::ffi::OsStringExt;
         let not_utf8 = vec![OsString::from("build"), OsString::from_vec(vec![0xff])];
-        assert_eq!(plan(&fake(&[]), None, &not_utf8), Plan::Cargo { release: false, banner: None });
+        assert_eq!(plan(&fake(&[]), None, &not_utf8), Plan::CargoDelegated);
     }
 
     #[test]
@@ -948,6 +997,14 @@ mod tests {
         assert_eq!(auth_status(&w, "h.example", Some(&HostFrom::Env)), "server named by RARGO_SERVER\nh.example (server srv.example:7459): authenticated (token stored)");
         assert_eq!(auth_status(&w, "named.example:1", Some(&HostFrom::File(PATH.into()))), format!("server named by {PATH}\nnamed.example:1 (server named.example:1): authenticated as ann (token t2)"));
         assert_eq!(auth_status(&w, "gone.example", None), "gone.example (server unknown (no answer from gone.example)): not authenticated; run `rargo auth`");
+
+        let mut w = fake(&[]);
+        w.open.push("127.0.0.1:27097".into());
+        assert_eq!(auth_status(&w, "127.0.0.1:27097", None), "127.0.0.1:27097 (server 127.0.0.1:27097): authentication disabled; nothing needs doing");
+        assert_eq!(
+            named(&w, "127.0.0.1:27097", path),
+            format!("{PATH} now names `127.0.0.1:27097` as your rargo server.\nThis server has authentication disabled. Next: `rargo build`.")
+        );
 
         let ann = format!("t9.{SECRET}");
         let stranger = format!("t8.{SECRET}");
