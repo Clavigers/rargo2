@@ -688,6 +688,8 @@ struct Part {
 }
 
 pub struct Placer {
+    pub(crate) guards: BTreeMap<PathBuf, crate::kept::Guard>,
+    pub(crate) warnings: Vec<String>,
     cache: PathBuf,
     pub placed: Placed,
     pub changed: bool,
@@ -711,6 +713,8 @@ impl Placer {
     pub fn new(cache_dir: &Path, placed: Placed, names: crate::tmp::Names) -> Placer {
         crate::tmp::sweep(&cache_dir.join("blobs"), ".incoming-");
         Placer {
+            guards: BTreeMap::new(),
+            warnings: Vec::new(),
             cache: cache_dir.join("blobs"),
             placed,
             changed: false,
@@ -729,6 +733,28 @@ impl Placer {
         let mounts = OutputMounts::current()?;
         for op in ops {
             mounts.check(op.path())?;
+            if let Some(guard) = self.guards.get(op.path()) {
+                let path = op.path();
+                let warning = match &op {
+                    // A whole-file replacement uses exchange, including when the old entry is a directory.
+                    Op::Remove(_) if guard.whole_file => continue,
+                    Op::Remove(_) | Op::Unlink(_) => guard.place(path, true, |_| Ok(()))?,
+                    Op::Install { ways, .. } => guard.place(path, false, |tmp| install(tmp, ways, &mut self.names))?,
+                    Op::Text(_, text) => guard.place(path, false, |tmp| rargo_net::io::file::write(tmp, text.as_bytes()))?,
+                    Op::Symlink(_, target) => guard.place(path, false, |tmp| {
+                        use std::os::unix::ffi::OsStrExt;
+                        rargo_net::io::file::symlink(std::ffi::OsStr::from_bytes(target), tmp)
+                    })?,
+                    // Worktree paths may have changed by the time we get here. Never
+                    // record a server hash against an unverified local inode.
+                    Op::Record(_, _) => continue,
+                    Op::Dir(_) => { rargo_net::io::file::create_dir_all(path)?; continue; }
+                };
+                if let Some(warning) = warning {
+                    self.warnings.push(warning);
+                }
+                continue;
+            }
             match op {
                 Op::Remove(path) => {
                     if let Ok(md) = rargo_net::io::file::symlink_metadata(&path) {

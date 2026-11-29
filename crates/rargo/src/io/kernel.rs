@@ -40,3 +40,13 @@ pub fn unmount(path: &std::ffi::CStr, flags: libc::c_int) -> io::Result<()> {
 pub fn flock(fd: RawFd, operation: libc::c_int) -> io::Result<()> {
     done(unsafe { libc::flock(fd, operation) })
 }
+
+/// Atomically exchanges two entries or publishes an entry only if its destination is absent.
+pub fn publish(from: &std::path::Path, to: &std::path::Path, exchange: bool) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    let flags = if exchange { libc::RENAME_EXCHANGE } else { libc::RENAME_NOREPLACE };
+    done(unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), flags) })
+}
