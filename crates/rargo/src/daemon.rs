@@ -1953,7 +1953,8 @@ impl Daemon {
                     let sent = snap.map(|s| &s.scan.index);
                     let writes = match sent {
                         Some(sent) => {
-                            let (writes, notes) = io::cpu(|| crate::kept::keep_edits(root, &targets, sent, since_ns, &mut written, writes));
+                            let (writes, notes, guards) = io::cpu(|| crate::kept::keep_edits(root, &targets, sent, since_ns, &mut written, writes));
+                            placer.guards.extend(guards);
                             for note in notes {
                                 let _ = out.send(LocalReply::Stderr(note.into_bytes()));
                             }
@@ -2000,6 +2001,9 @@ impl Daemon {
                     }
                 }
                 CommandEffect::None => {}
+            }
+            for warning in placer.warnings.drain(..) {
+                let _ = out.send(LocalReply::Stderr(warning.into_bytes()));
             }
             if command.ready_to_fetch() {
                 let hashes = placer.wanting();
