@@ -508,6 +508,16 @@ fn daemon_replies(stream: &mut (impl Read + Write), req: &LocalRequest, mut each
 fn main() {
     let argv0 = std::env::args_os().next();
     let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if raw.first().is_some_and(|arg| arg == "--rargo-probe-userns") {
+        let pairs = raw[1..].chunks_exact(2);
+        if !pairs.remainder().is_empty() {
+            io::process::exit(255);
+        }
+        let binds = pairs.map(|p| (p[0].to_string_lossy().into_owned(), p[1].to_string_lossy().into_owned())).collect::<Vec<_>>();
+        let result = io::on_this_thread(|| own_user_namespace().and_then(|()| build_namespace(&binds)));
+        let code = result.err().map(|e| e.raw_os_error().filter(|n| (1..255).contains(n)).unwrap_or(255)).unwrap_or(0);
+        io::process::exit(code);
+    }
     let world = Real::read();
     if raw.first().is_some_and(|arg| arg == "install") && !world.vars.iter().any(|(name, _)| name == "RARGO_BYPASS") {
         install::run(&world, &raw);
@@ -860,15 +870,49 @@ fn passthrough(args: &[OsString]) -> ! {
     io::process::exit(101)
 }
 
+/// Enters a mount namespace with `binds` in place, or fails with this process as it was.
+///
+/// Without the right to make a mount namespace directly, one is made inside a new user
+/// namespace, and a user namespace cannot be left again. Where the system lets an unprivileged
+/// process make one and then refuses it everything inside (Ubuntu's AppArmor restriction), a
+/// failed attempt would leave the program running as nobody, unable to reach even a socket any
+/// user may open. So the whole attempt is made first in a child, and only one that worked there
+/// is made here.
 fn enter_namespace(binds: &[(String, String)]) -> std::io::Result<()> {
-    use namespace::mount;
-    let (uid, gid) = (io::process::uid(), io::process::gid());
     if namespace::unshare(libc::CLONE_NEWNS).is_err() {
-        namespace::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS)?;
-        namespace::write_proc("/proc/self/setgroups", "deny")?;
-        namespace::write_proc("/proc/self/uid_map", &format!("{uid} {uid} 1"))?;
-        namespace::write_proc("/proc/self/gid_map", &format!("{gid} {gid} 1"))?;
+        let mut probe = io::process::Command::new(std::env::current_exe()?);
+        probe.arg("--rargo-probe-userns");
+        for (real, at) in binds {
+            probe.arg(real).arg(at);
+        }
+        match probe.status()?.code() {
+            Some(0) => {}
+            Some(n @ 1..=254) => return Err(std::io::Error::from_raw_os_error(n)),
+            _ => return Err(std::io::Error::other("user namespace probe failed")),
+        }
+        own_user_namespace().unwrap_or_else(namespace_setup_failed);
     }
+    build_namespace(binds).unwrap_or_else(namespace_setup_failed);
+    Ok(())
+}
+
+// Once unshare has succeeded, falling back would execute the program in a partial namespace.
+fn namespace_setup_failed(err: std::io::Error) {
+    eprintln!("error: could not finish setting up the mount namespace: {err}");
+    io::process::exit(101)
+}
+
+/// Moves this thread into a new user namespace, with a mount namespace of its own, as the same user.
+fn own_user_namespace() -> std::io::Result<()> {
+    let (uid, gid) = (io::process::uid(), io::process::gid());
+    namespace::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS)?;
+    namespace::write_proc("/proc/self/setgroups", "deny")?;
+    namespace::write_proc("/proc/self/uid_map", &format!("{uid} {uid} 1"))?;
+    namespace::write_proc("/proc/self/gid_map", &format!("{gid} {gid} 1"))
+}
+
+fn build_namespace(binds: &[(String, String)]) -> std::io::Result<()> {
+    use namespace::mount;
     mount(None, Path::new("/"), None, libc::MS_REC | libc::MS_PRIVATE, None)?;
     let entries: Vec<io::file::DirEntry> = io::file::read_dir("/")?.filter_map(|e| e.ok()).collect();
     let covered = ["/tmp", "/mnt", "/media", "/srv", "/opt", "/home", "/var"]
