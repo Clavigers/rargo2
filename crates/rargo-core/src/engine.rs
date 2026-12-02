@@ -35,6 +35,130 @@ pub trait Live {
     fn ingest(&self, path: &[u8]) -> Option<MEntry>;
 }
 
+/// The names of the `# env-dep:` lines of a rustc dep-info file.
+pub fn env_deps(text: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in String::from_utf8_lossy(text).lines() {
+        if let Some(rest) = line.strip_prefix("# env-dep:") {
+            let name = rest.split('=').next().unwrap_or(rest);
+            if !name.is_empty() && !out.iter().any(|n| n == name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// What one attempt of a compile has printed so far.
+enum Gate {
+    /// Not yet known whether the attempt will be run again with more of the client's
+    /// environment: its output waits.
+    Holding(Vec<(bool, Vec<u8>)>),
+    /// The attempt will stand: its output streams through.
+    Open,
+    /// The attempt reads a variable it was not given: it will be run again with it,
+    /// so what it prints is never shown.
+    Muted,
+}
+
+/// The observer of one attempt of a compile. Rustc writes its dep-info, with the
+/// variables the crate reads at compile time, before metadata and before most
+/// diagnostics; until then nothing reaches the user, so an attempt that is then
+/// run again with more variables prints nothing (#886).
+struct EnvGate {
+    inner: Arc<dyn Observer>,
+    given: BTreeSet<Vec<u8>>,
+    client_env: Arc<ClientEnv>,
+    store: Arc<Store>,
+    state: RefCell<Gate>,
+}
+
+impl EnvGate {
+    fn reads_more(&self, names: &[String]) -> bool {
+        names.iter().any(|n| !self.given.contains(n.as_bytes()) && self.client_env.may_have(n))
+    }
+
+    fn dep_info(&self, line: &[u8], live: Option<&dyn Live>) -> Option<Vec<String>> {
+        if !line.starts_with(b"{") || !line.windows(10).any(|w| w == b"\"dep-info\"") {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_slice(line).ok()?;
+        if v.get("emit").and_then(|e| e.as_str()) != Some("dep-info") {
+            return None;
+        }
+        let path = v.get("artifact")?.as_str()?;
+        let MEntry::File { hash, .. } = live?.ingest(path.as_bytes())? else { return None };
+        Some(env_deps(&self.store.read(&hash).ok()?))
+    }
+
+    fn open(&self, live: Option<&dyn Live>) {
+        let held = match std::mem::replace(&mut *self.state.borrow_mut(), Gate::Open) {
+            Gate::Holding(held) => held,
+            other => {
+                *self.state.borrow_mut() = other;
+                return;
+            }
+        };
+        for (err, data) in held {
+            if err {
+                self.inner.stderr_line(&data, live);
+            } else {
+                self.inner.stdout(&data);
+            }
+        }
+    }
+
+    fn shown_live(&self) -> bool {
+        matches!(*self.state.borrow(), Gate::Open)
+    }
+}
+
+impl Observer for EnvGate {
+    fn miss(&self) {
+        self.inner.miss()
+    }
+    fn cache_hit(&self) {
+        self.inner.cache_hit()
+    }
+    fn queued(&self, running: usize, waiting: usize) {
+        self.inner.queued(running, waiting)
+    }
+    fn wants_explanation(&self) -> bool {
+        self.inner.wants_explanation()
+    }
+    fn explain(&self, why: &str) {
+        self.inner.explain(why)
+    }
+    fn stdout(&self, data: &[u8]) {
+        match &mut *self.state.borrow_mut() {
+            Gate::Holding(held) => return held.push((false, data.to_vec())),
+            Gate::Muted => return,
+            Gate::Open => {}
+        }
+        self.inner.stdout(data)
+    }
+    fn stderr_line(&self, line: &[u8], live: Option<&dyn Live>) {
+        if matches!(*self.state.borrow(), Gate::Holding(_)) {
+            match self.dep_info(line, live) {
+                Some(names) if self.reads_more(&names) => {
+                    *self.state.borrow_mut() = Gate::Muted;
+                    return;
+                }
+                Some(_) => self.open(live),
+                None => {
+                    if let Gate::Holding(held) = &mut *self.state.borrow_mut() {
+                        held.push((true, line.to_vec()));
+                    }
+                    return;
+                }
+            }
+        }
+        if self.shown_live() {
+            self.inner.stderr_line(line, live)
+        }
+    }
+}
+
 pub struct LiveCtl<'a> {
     action: &'a Arc<ActionFs>,
     store: &'a Store,
@@ -79,6 +203,12 @@ impl ClientEnv {
 
     pub fn to_map(&self) -> BTreeMap<String, String> {
         self.vars.borrow().clone()
+    }
+
+    /// Whether the client has `name`, or may have it once asked.
+    fn may_have(&self, name: &str) -> bool {
+        self.contains_key(name)
+            || (self.asker.is_some() && !rargo_proto::env_allowed(name) && !self.checked.borrow().contains(name))
     }
 
     pub fn ensure(&self, names: &[String]) -> Result<()> {
@@ -485,6 +615,10 @@ impl Engine {
 
     fn replay(&self, result: &ActionResult, observer: &dyn Observer) {
         observer.cache_hit();
+        self.show_output(result, observer);
+    }
+
+    fn show_output(&self, result: &ActionResult, observer: &dyn Observer) {
         if let Ok(out) = self.store.read(&result.stdout) {
             if !out.is_empty() {
                 observer.stdout(&out);
@@ -521,7 +655,7 @@ impl Engine {
     }
 
     /// With `forget_failed`, a `no_cache` run that fails removes the traces it bypassed, so a later run cannot replay an older pass.
-    fn obtain_as(&self, req: Request, forget_failed: bool) -> Result<Outcome> {
+    fn obtain_as(&self, mut req: Request, forget_failed: bool) -> Result<Outcome> {
         let id = self.actions.borrow_mut().begin();
         let _requester = Requester { engine: self, id };
         let mut announced = false;
@@ -568,8 +702,23 @@ impl Engine {
                 }
             }
 
-            let (result, obs, side) = loop {
-                let (result, obs, tainted, side) = match self.run(&spec, &req) {
+            let observer = req.observer.clone();
+            let (result, obs, side, gate) = loop {
+                let gate = (spec.kind == ActionKind::Rustc).then(|| {
+                    Arc::new(EnvGate {
+                        inner: observer.clone(),
+                        given: spec.env.keys().cloned().collect(),
+                        client_env: req.client_env.clone(),
+                        store: self.store.clone(),
+                        state: RefCell::new(Gate::Holding(Vec::new())),
+                    })
+                });
+                if let Some(g) = &gate {
+                    req.observer = g.clone();
+                }
+                let ran = self.run(&spec, &req);
+                req.observer = observer.clone();
+                let (result, obs, tainted, side) = match ran {
                     Ok(v) => v,
                     Err(e) => {
                         let why = if let Some(t) = e.downcast_ref::<ActionTimedOut>() {
@@ -594,8 +743,8 @@ impl Engine {
                 let ran = self.actions.borrow_mut().ran(id, tainted, cacheable);
                 match ran {
                     Ran::Again => continue,
-                    Ran::Record => break (result, Some(obs), side),
-                    Ran::Keep => break (result, None, side),
+                    Ran::Record => break (result, Some(obs), side, gate),
+                    Ran::Keep => break (result, None, side, gate),
                 }
             };
             let obs = obs.map(|mut obs| {
@@ -633,6 +782,9 @@ impl Engine {
                     self.stats.env_reruns.set(self.stats.env_reruns.get() + 1);
                     continue;
                 }
+            }
+            if gate.is_some_and(|g| !g.shown_live()) {
+                self.show_output(&result, &*req.observer);
             }
             self.actions.borrow_mut().done(id);
             return Ok(Outcome { result, cached: false, side });
