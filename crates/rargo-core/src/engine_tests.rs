@@ -11,7 +11,7 @@
 
 use crate::buildview::{BaseView, BuildView, HostMemo, Hosted, Mount, OutputsLayer, Region, LEVEL_FULL};
 use crate::db::Db;
-use crate::engine::{ClientEnv, Engine, Kept, NullObserver, Request};
+use crate::engine::{ClientEnv, Engine, Kept, Live, NullObserver, Observer, Request};
 use crate::fn_code::{
     self,
     fixture::{self, Function, Run},
@@ -29,7 +29,7 @@ use fusewire::abi::{
     fuse_read_in, fuse_release_in, fuse_write_in, FUSE_CREATE, FUSE_LOOKUP, FUSE_OPEN, FUSE_READ, FUSE_READDIR,
     FUSE_RELEASE, FUSE_ROOT_ID, FUSE_WRITE,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::mem::{offset_of, size_of};
 use std::os::fd::{AsRawFd, RawFd};
@@ -569,6 +569,22 @@ fn sh(p: &mut Proc, script: &str) -> i32 {
                 None => 1,
             }
         }
+        "rustc env!" | "rustc option_env!" | "rustc fails early" => {
+            const DEP_INFO: &str = "{\"$message_type\":\"artifact\",\"artifact\":\"/w/m.d\",\"emit\":\"dep-info\"}\n";
+            if script == "rustc fails early" {
+                p.err("error: expected item\n");
+                return 1;
+            }
+            p.write(b"m.d", b"m.d: m.rs\n\n# env-dep:RUST_APP_URL\n", 0o666).expect("rustc writes its dep-info");
+            if p.var(b"RUST_APP_URL").is_none() && script == "rustc env!" {
+                p.err("error: environment variable `RUST_APP_URL` not defined at compile time\n");
+                p.err(DEP_INFO);
+                return 1;
+            }
+            p.err(DEP_INFO);
+            p.err("warning: unused variable\n");
+            echo(p, "value", "RUST_APP_URL")
+        }
         "echo value=$FOO" => echo(p, "value", "FOO"),
         "echo other=$BAR" => echo(p, "other", "BAR"),
         "flaky" => {
@@ -862,6 +878,72 @@ fn declared_environment_variables_become_part_of_the_key() {
         assert_eq!(fx.text(&d.result.stdout), "value=\n");
         let e = fx.engine.obtain(fx.req("echo other=$BAR", &[], &[("BAR", "x")], &[])).unwrap();
         assert_eq!(fx.text(&e.result.stdout), "other=\n");
+    });
+}
+
+/// What a compile shows its user: `live` lines came while it ran, `err` lines
+/// after it ended.
+#[derive(Default)]
+struct Shown {
+    lines: RefCell<Vec<String>>,
+    hits: Cell<usize>,
+}
+
+impl Observer for Shown {
+    fn stdout(&self, data: &[u8]) {
+        self.lines.borrow_mut().push(format!("out {}", String::from_utf8_lossy(data).trim_end()));
+    }
+    fn stderr_line(&self, line: &[u8], live: Option<&dyn Live>) {
+        let how = if live.is_some() { "live" } else { "err" };
+        self.lines.borrow_mut().push(format!("{how} {}", String::from_utf8_lossy(line)));
+    }
+    fn cache_hit(&self) {
+        self.hits.set(self.hits.get() + 1);
+    }
+}
+
+#[test]
+fn a_compile_run_again_for_a_variable_it_reads_shows_only_the_run_with_it() {
+    sim::test(|| {
+        let fx = fixture(sh);
+        let compile = |script: &str, client_env: &[(&str, &str)]| {
+            let shown = Arc::new(Shown::default());
+            let mut req = fx.req(script, &[], client_env, &["RUST_APP_URL"]);
+            req.spec.kind = ActionKind::Rustc;
+            req.observer = shown.clone();
+            let outcome = fx.engine.obtain(req).unwrap();
+            let mut lines = shown.lines.borrow().clone();
+            lines.sort();
+            (outcome, lines, shown.hits.get())
+        };
+        let dep_info = "live {\"$message_type\":\"artifact\",\"artifact\":\"/w/m.d\",\"emit\":\"dep-info\"}";
+        let client = [("RUST_APP_URL", "http://y")];
+        for script in ["rustc env!", "rustc option_env!"] {
+            let reruns = fx.engine.stats.env_reruns.get();
+            let (outcome, lines, hits) = compile(script, &client);
+            assert!(outcome.result.success() && !outcome.cached, "{script}");
+            assert_eq!(fx.engine.stats.env_reruns.get(), reruns + 1, "{script}: the first run lacked the variable");
+            assert_eq!(hits, 0);
+            assert_eq!(lines, ["live warning: unused variable", dep_info, "out value=http://y"], "{script}: streamed from its dep-info on");
+
+            let (outcome, lines, hits) = compile(script, &client);
+            assert!(outcome.cached);
+            assert_eq!(hits, 1);
+            assert_eq!(lines, ["err warning: unused variable", &dep_info.replacen("live", "err", 1), "out value=http://y"],
+                "{script}: replayed");
+        }
+
+        let (outcome, lines, _) = compile("rustc env!", &[]);
+        assert!(!outcome.result.success());
+        assert_eq!(
+            lines,
+            ["live error: environment variable `RUST_APP_URL` not defined at compile time", dep_info],
+            "a client without the variable sees the real error once"
+        );
+
+        let (outcome, lines, _) = compile("rustc fails early", &client);
+        assert!(!outcome.result.success());
+        assert_eq!(lines, ["err error: expected item"], "a compile that ends before its dep-info is shown at its end");
     });
 }
 

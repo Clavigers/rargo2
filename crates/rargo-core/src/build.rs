@@ -1601,20 +1601,16 @@ impl Observer for TestObserver {
 }
 
 fn rustc_env_deps(r: &ActionResult, store: &Store) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for (path, e) in &r.outputs.entries {
         if !path.ends_with(b".d") {
             continue;
         }
         let MEntry::File { hash, .. } = e else { continue };
         let Ok(text) = store.read(hash) else { continue };
-        for line in String::from_utf8_lossy(&text).lines() {
-            if let Some(rest) = line.strip_prefix("# env-dep:") {
-                let name = rest.split('=').next().unwrap_or(rest);
-                assert!(!name.contains('='));
-                if !name.is_empty() && !out.iter().any(|n| n == name) {
-                    out.push(name.to_string());
-                }
+        for name in crate::engine::env_deps(&text) {
+            if !out.contains(&name) {
+                out.push(name);
             }
         }
     }
